@@ -1,0 +1,269 @@
+"""Persistent catalog. Managed objects use opaque names, never a client-supplied OS path."""
+import hashlib
+import re
+import shutil
+import sqlite3
+import threading
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+
+from common import CHUNK, HOME, Problem, check, component, display, files, linked, relpath, safejoin, sha
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS person(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, secret TEXT NOT NULL UNIQUE, label TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS folder(
+ id INTEGER PRIMARY KEY, owner INTEGER, parent INTEGER, name TEXT, UNIQUE(owner,parent,name));
+CREATE TABLE IF NOT EXISTS dataset(
+ id TEXT PRIMARY KEY, owner INTEGER NOT NULL, folder INTEGER NOT NULL, name TEXT NOT NULL,
+ note TEXT NOT NULL, n INTEGER NOT NULL, total INTEGER NOT NULL, ready INTEGER DEFAULT 0,
+ published TEXT, signature TEXT, created TEXT DEFAULT CURRENT_TIMESTAMP,
+ external TEXT, UNIQUE(owner,folder,name));
+CREATE TABLE IF NOT EXISTS item(
+ dataset TEXT, idx INTEGER, name TEXT, norm TEXT, length INTEGER, digest TEXT, done INTEGER,
+ PRIMARY KEY(dataset,idx), UNIQUE(dataset,norm));
+CREATE INDEX IF NOT EXISTS by_owner ON dataset(owner,folder);
+CREATE INDEX IF NOT EXISTS by_public ON dataset(published);
+"""
+
+
+class Catalog:
+    def __init__(self, base, config=HOME):
+        self.protected = [Path(config).resolve(), HOME.resolve()]
+        self.base = Path(base).resolve() / ".datacabinet"
+        self.objects = self.base / "objects"
+        self.objects.mkdir(parents=True, exist_ok=True)
+        check(not linked(self.base) and not linked(self.objects), "数据目录不能是链接")
+        self.db = self.base / "index.sqlite"
+        self.locks = [threading.Lock() for _ in range(128)]
+        self.gate = threading.RLock()
+        with self.session() as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.executescript(SCHEMA)
+
+    @contextmanager
+    def session(self):
+        db = sqlite3.connect(self.db, timeout=30)
+        db.row_factory = sqlite3.Row
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    def who(self, db, token, op, args):
+        check(re.fullmatch('[a-f0-9]{64}', token or ''), "客户端身份无效")
+        secret = hashlib.sha256(token.encode()).hexdigest()
+        if op == "identify":
+            name = display(args["label"], 32)
+            db.execute("""INSERT INTO person(secret,label) VALUES(?,?)
+                      ON CONFLICT(secret) DO UPDATE SET label=excluded.label""", (secret, name))
+        row = db.execute("SELECT id,label FROM person WHERE secret=?", (secret,)).fetchone()
+        check(row, "请先设置个人标识")
+        return row
+
+    def request(self, token, op, a, data=b''):
+        with self.session() as db:
+            user = self.who(db, token, op, a)
+            me = user["id"]
+            if op == 'identify':
+                return dict(user)
+            if op == 'list':
+                return self.listing(db, me, a)
+            if op in ('folder', 'start'):
+                parent = int(a.get("folder", 0))
+                check(not parent or db.execute("SELECT 1 FROM folder WHERE owner=? AND id=?",
+                      (me, parent)).fetchone(), "没有此文件夹")
+                name = component(display(a['name']))
+                if op == 'folder':
+                    return {"id": db.execute("INSERT INTO folder(owner,parent,name) VALUES(?,?,?)",
+                                              (me, parent, name)).lastrowid}
+                key = a['id']
+                check(re.fullmatch('[a-f0-9]{32}', key), "任务编号错误")
+                total, count = a['total'], a['count']
+                check(type(total) is int and type(count) is int and
+                      0 <= total < 2**60 and 1 <= count <= 5000000, "数据集为空或超出限制")
+                with self.gate:
+                    old = db.execute("SELECT * FROM dataset WHERE id=?", (key,)).fetchone()
+                    if old:
+                        check((old['owner'],old['name'],old['total'],old['n'],old['folder']) ==
+                              (me,name,total,count,parent) and not old['external'], "任务信息不一致")
+                        return {"ready": bool(old['ready'])}
+                    note = str(a.get('note','')).strip()[:500]
+                    check(shutil.disk_usage(self.objects).free > total + 64*1024**2, "服务器剩余空间不足")
+                    db.execute("""INSERT INTO dataset(id,owner,folder,name,note,n,total)
+                                  VALUES(?,?,?,?,?,?,?)""", (key,me,parent,name,note,count,total))
+                    (self.objects / key).mkdir(exist_ok=True)
+                    db.commit()
+                return {"ready": False}
+
+            key = a['id']
+            row = db.execute("SELECT * FROM dataset WHERE id=?", (key,)).fetchone()
+            own = row and row['owner'] == me
+            check(own or (row and row['published'] and row['ready']), "数据集不存在或无访问权限")
+            if op == 'items':
+                check(row['ready'], "数据尚未完成")
+                rows = db.execute("""SELECT idx,name,length,digest FROM item WHERE dataset=?
+                          AND idx>=? ORDER BY idx LIMIT 1000""", (key,int(a.get('first',0))))
+                return {"files":[dict(x) for x in rows]}
+            if op == 'read':
+                check(row['ready'], "数据尚未完成")
+                part = db.execute("SELECT * FROM item WHERE dataset=? AND idx=?",
+                                  (key,int(a['idx']))).fetchone()
+                check(part and 0 <= a['offset'] <= part['length'], "文件或偏移无效")
+                path = (safejoin(row['external'], part['name']) if row['external']
+                        else self.objects / key / str(part['idx']))
+                check(not linked(path) and path.stat().st_size == part['length'], "原始文件已变更")
+                with path.open('rb') as f:
+                    f.seek(a['offset'])
+                    return f.read(CHUNK)
+            check(own and not row['external'], "仅所有者可操作")
+            if op == 'publish':
+                check(row['ready'] and type(a['visible']) is bool, "数据尚未完成")
+                if a['visible']:
+                    db.execute("""UPDATE dataset SET published=CURRENT_TIMESTAMP,signature=?
+                                  WHERE id=? AND published IS NULL""", (user['label'],key))
+                else:
+                    db.execute("UPDATE dataset SET published=NULL WHERE id=?", (key,))
+                return {}
+            if op == 'finish':
+                if not row['ready']:
+                    with self.gate:
+                        s = db.execute("SELECT COUNT(*),SUM(length) FROM item WHERE dataset=? AND done=1",
+                                       (key,)).fetchone()
+                        check(tuple(s) == (row['n'],row['total']), "未完成全部文件校验")
+                        db.execute("UPDATE dataset SET ready=1 WHERE id=?", (key,))
+                        db.commit()
+                return {}
+            check(not row['ready'], "已完成的数据集不能改写")
+            if op == "progress":
+                idx = int(a["first"])
+                rows = db.execute("""SELECT idx,length,digest,done FROM item WHERE dataset=?
+                                AND idx>=? AND idx<? ORDER BY idx""", (key,idx,idx+1000))
+                result = {}
+                for x in rows:
+                    f = self.objects / key / str(x['idx'])
+                    offset = x["length"] if x['done'] else (f.stat().st_size if f.exists() else 0)
+                    result[str(x["idx"])] = [offset, x['digest'], x['done']]
+                return result
+            if op == "push":
+                idx = int(a['idx'])
+                check(0 <= idx < row['n'], "序号无效")
+                with self.locks[hash((key,idx)) % len(self.locks)]:
+                    return self.append(db, row, idx, a, data)
+            if op == "discard":
+                with self.gate:
+                    current = db.execute("SELECT ready FROM dataset WHERE id=?", (key,)).fetchone()
+                    check(current and not current[0], "只能取消未完成的任务")
+                    db.execute("DELETE FROM item WHERE dataset=?", (key,))
+                    db.execute("DELETE FROM dataset WHERE id=?", (key,))
+                    db.commit()
+                    shutil.rmtree(self.objects / key, ignore_errors=True)
+                return {}
+            raise Problem("未识别的请求")
+
+    def append(self, db, row, idx, a, data):
+        key = row['id']
+        name, length, digest = relpath(a['name']), int(a['length']), a['digest']
+        offset = int(a['offset'])
+        check(0 <= offset <= length <= row['total'] and len(data) == min(CHUNK, length-offset)
+              and re.fullmatch('[0-9a-f]{64}',digest), "分块信息不一致")
+        target = self.objects / key / str(idx)
+        check(not linked(target) and not linked(target.parent), "存储位置异常")
+        with self.gate:
+            current = db.execute("SELECT ready FROM dataset WHERE id=?", (key,)).fetchone()
+            check(current and not current[0], "任务已结束")
+            part = db.execute("SELECT * FROM item WHERE dataset=? AND idx=?", (key,idx)).fetchone()
+            if part:
+                check((part['name'],part['length'],part['digest']) == (name,length,digest),
+                      "本地文件发生变化，请重新建立任务")
+                if part['done']:
+                    return {"next":length}
+            else:
+                check(offset == 0, "请从上次保存的位置重试")
+                db.execute("INSERT INTO item VALUES(?,?,?,?,?,?,0)",
+                           (key,idx,name,name.casefold(),length,digest))
+                db.commit()
+        pos = target.stat().st_size if target.exists() else 0
+        if pos > offset and pos == offset + len(data) and pos < length:
+            return {"next":pos}
+        check(pos == offset or pos == offset + len(data) == length, "传输位置已改变，请重试")
+        if pos == offset:
+            check(shutil.disk_usage(self.objects).free > len(data)+16*1024**2, "数据盘可用空间不足")
+            with target.open('ab') as stream:
+                stream.write(data)
+        pos = offset + len(data)
+        if pos == length:
+            if sha(target) != digest:
+                target.unlink(missing_ok=True)
+                raise Problem("服务端校验失败，请重试此任务")
+            db.execute("UPDATE item SET done=1 WHERE dataset=? AND idx=?", (key,idx))
+        return {"next":pos}
+
+    def listing(self, db, me, a):
+        public = bool(a.get('public'))
+        parent, q = int(a.get('folder',0)), a.get("q","").strip().casefold()
+        folders = [] if public else [dict(x) for x in db.execute(
+            "SELECT id,parent,name FROM folder WHERE owner=? ORDER BY name",(me,))]
+        parts = {f["id"]: f for f in folders}
+        where = "d.published IS NOT NULL" if public else "d.owner=?"
+        args = [] if public else [me]
+        if not public and not q:
+            where += " AND d.folder=?"
+            args.append(parent)
+        sql = """SELECT d.id,d.name,d.note,d.folder,d.owner,d.n,d.total,d.published,d.created,
+                  COALESCE(d.signature,p.label) author FROM dataset d JOIN person p ON p.id=d.owner
+                  WHERE d.ready=1 AND """ + where + " ORDER BY COALESCE(d.published,d.created) DESC,d.rowid DESC"
+        result = []
+        for entry in db.execute(sql,args):
+            r = dict(entry)
+            r['mine'] = me == r['owner']
+            r['author'] += f" · {r['owner']:03d}"
+            r["path"] = ""
+            if not public:
+                i = r["folder"]
+                while i in parts:
+                    r["path"] = parts[i]["name"] + "/" + r["path"]
+                    i = parts[i]["parent"]
+            else:
+                r["folder"] = 0
+            if not q or q in " ".join((r['name'],r['path'],r['author'],r['note'])).casefold():
+                result.append(r)
+        return {"rows":result,"folders":folders,"uid":me}
+
+    def index_local(self, root, progress=lambda s: None):
+        """Administrator explicitly imports one existing folder as a public read-only snapshot."""
+        root = Path(root).resolve()
+        check(root.name and not str(root).startswith("\\\\") and all(
+              not root.is_relative_to(p) and not p.is_relative_to(root)
+              for p in [self.base, *self.protected]), "请选择数据柜存储目录和配置目录以外的本机资料子目录")
+        component(display(root.name))
+        key = uuid.uuid4().hex
+        rows, total = [], 0
+        for i, (name,p) in enumerate(files(root)):
+            if i % 100 == 0:
+                progress(f"正在登记第 {i+1} 个文件")
+            length = p.stat().st_size
+            rows.append((key,i,name,name.casefold(),length,sha(p),1))
+            total += length
+        check(rows, "目录为空")
+        with self.session() as db:
+            db.execute("INSERT OR IGNORE INTO person VALUES(0,'local','服务器资料')")
+            db.execute("""INSERT INTO dataset(id,owner,folder,name,note,n,total,ready,published,signature,external)
+                        VALUES(?,0,0,?,'管理员登记的只读目录',?,?,1,CURRENT_TIMESTAMP,'服务器资料',?)""",
+                       (key,root.name,len(rows),total,str(root)))
+            db.executemany("INSERT INTO item VALUES(?,?,?,?,?,?,?)",rows)
+        return key
+
+    def registered(self):
+        with self.session() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT id,name,external FROM dataset WHERE owner=0 AND external IS NOT NULL ORDER BY name")]
+
+    def unregister(self, key):
+        """Only remove the catalog entry. An external folder is never modified."""
+        with self.session() as db:
+            deleted = db.execute("DELETE FROM dataset WHERE id=? AND owner=0 AND external IS NOT NULL", (key,))
+            check(deleted.rowcount == 1, "该目录未登记")
+            db.execute("DELETE FROM item WHERE dataset=?", (key,))

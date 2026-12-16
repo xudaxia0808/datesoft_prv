@@ -1,0 +1,166 @@
+import os
+import tempfile
+import threading
+import time
+import unittest
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from common import CHUNK, Problem, safejoin
+from network import API, device_secret
+from service import Service
+from transfers import Transfers, Paused, upload, download, manifest
+
+class TestCabinet(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp=Path(tmp.name)
+        self.service=Service(self.tmp/'data',self.tmp/'cfg','127.0.0.1',0,lambda _:None).start()
+        self.addCleanup(self.service.stop)
+        self.a=self.client('a')
+        self.b=self.client('b')
+        self.dir=self.tmp/'资料'
+        self.dir.mkdir()
+        (self.dir/'图片').mkdir()
+        (self.dir/'图片'/'1.jpg').write_bytes(b"abc")
+        (self.dir/'空文件').write_bytes(b'')
+        (self.dir/'点云.pcd').write_bytes(os.urandom(CHUNK+200))
+        self.job=dict(id=uuid.uuid4().hex,name="测试集",folder=0,note='采集',source=str(self.dir))
+        self.key=self.job['id']
+        self.cache=self.tmp/'manifest.json'
+
+    def client(self,name):
+        api=API('127.0.0.1',self.service.port)
+        self.addCleanup(api.close)
+        api.call('info')
+        self.assertEqual(api.pin,self.service.fingerprint)
+        api.token=device_secret(self.tmp/name)
+        api.call('identify',label='小林')
+        return api
+
+    def send(self):
+        upload(self.a,self.job,self.cache,threading.Event(),lambda *_:None)
+
+    def test_roundtrip(self):
+        self.job['folder']=self.a.call('folder',folder=0,name='样本')['id']
+        self.send()
+        self.assertFalse(self.b.call('list',q='测试')['rows'])
+        self.assertRaises(Problem,self.b.call,'items',id=self.key)
+        row=self.a.call('list',q="样本")['rows'][0]
+        self.assertEqual(row['n'],3)
+        self.a.call('publish',id=self.key,visible=True)
+        self.a.call('identify',label='新名称')
+        pub=self.b.call('list',public=True,q='小林')['rows'][0]
+        self.assertTrue(pub['author'].startswith('小林'))
+        self.assertRaises(Problem,self.b.call,'publish',id=self.key,visible=False)
+        dest=self.tmp/'out'
+        copy=dict(id=self.key,task=uuid.uuid4().hex,dest=str(dest),selected=['图片'])
+        download(self.b,copy,None,threading.Event(),lambda *_:None)
+        self.assertFalse((dest/'点云.pcd').exists())
+        copy['selected']=[]
+        download(self.b,copy,None,threading.Event(),lambda *_:None)
+        for f in self.dir.rglob('*'):
+            if f.is_file():
+                self.assertEqual(f.read_bytes(),(dest/f.relative_to(self.dir)).read_bytes())
+        self.a.call('publish',id=self.key,visible=False)
+        self.assertRaises(Problem,self.b.call,'read',id=self.key,idx=0,offset=0)
+        self.assertEqual(self.b.call('list',public=True)['rows'],[])
+
+    def test_interruption(self):
+        stop=threading.Event()
+        def pause(amount,*_):
+            if amount==CHUNK:
+                stop.set()
+        with self.assertRaises(Paused):
+            upload(self.a,self.job,self.cache,stop,pause)
+        self.assertFalse(self.a.call('list')['rows'])
+        self.assertRaises(Problem,self.a.call,'finish',id=self.key)
+        self.assertTrue(any(x[0]==CHUNK for x in self.a.call('progress',first=0,id=self.key).values()))
+        previous=self.service.fingerprint
+        self.a.close()
+        self.b.close()
+        self.service.stop()
+        self.service=Service(self.tmp/'data',self.tmp/'cfg','127.0.0.1',0,lambda _:None).start()
+        self.addCleanup(self.service.stop)
+        self.assertEqual(self.service.fingerprint,previous)
+        self.a=self.client('a')
+        self.send()
+        self.assertEqual(len(manifest(self.a,self.key)),3)
+        partial=dict(id=self.key,task="one",dest=str(self.tmp/'copy'))
+        stop.clear()
+        with self.assertRaises(Paused):
+            download(self.a,partial,None,stop,pause)
+        stop.clear()
+        download(self.a,partial,None,stop,lambda *_:None)
+        self.assertEqual((self.dir/'点云.pcd').read_bytes(),(self.tmp/'copy'/'点云.pcd').read_bytes())
+
+    def test_pin_and_names(self):
+        with self.assertRaises(Problem):
+            API('127.0.0.1',self.service.port,'0'*64).call('info')
+        for s in ('../aa','foo/../x','C:/test','con.txt','x\\y','x:a','/photo','x.'):
+            with self.assertRaises(Problem):
+                safejoin(self.tmp,s)
+        self.assertNotEqual(self.a.call('list')['uid'],self.b.call('list')['uid'])
+
+    def test_admin_import(self):
+        key=self.service.catalog.index_local(self.dir)
+        self.assertEqual(len(manifest(self.b,key)),3)
+        self.assertRaises(Problem,self.b.call,'publish',id=key,visible=False)
+        self.assertEqual(self.service.catalog.registered()[0]['id'],key)
+        self.service.catalog.unregister(key)
+        self.assertRaises(Problem,self.b.call,'items',id=key)
+        self.assertTrue((self.dir/'点云.pcd').is_file())
+        self.assertRaises(Problem,self.service.catalog.index_local,self.tmp/'cfg')
+
+    def test_single_file(self):
+        source=self.dir/'点云.pcd'
+        self.job.update(single=True,source=str(source))
+        self.send()
+        self.assertEqual([x['name'] for x in manifest(self.a,self.key)],[source.name])
+        self.assertRaises(Problem,self.service.catalog.unregister,self.key)
+        self.assertRaises(Problem,self.a.call,'discard',id=self.key)
+
+    def test_many_files(self):
+        for n in range(1022):
+            (self.dir/'图片'/f'帧-{n}.bin').write_bytes(str(n).encode())
+        self.send()
+        self.assertEqual(len(manifest(self.a,self.key)),1025)
+        dest=self.tmp/'out'
+        download(self.a,dict(id=self.key,task='test',dest=str(dest)),None,threading.Event(),lambda *_:None)
+        for f in self.dir.rglob('*'):
+            if f.is_file():
+                self.assertEqual(f.read_bytes(),(dest/f.relative_to(self.dir)).read_bytes())
+
+    def test_team_sessions(self):
+        self.send()
+        self.a.call('publish',id=self.key,visible=True)
+        barrier=threading.Barrier(30,timeout=25)
+        def member(i):
+            api=API('127.0.0.1',self.service.port,self.service.fingerprint,os.urandom(32).hex())
+            try:
+                barrier.wait()
+                uid=api.call('identify',label=f'成员{i}')['id']
+                self.assertEqual(api.call('list')['rows'],[])
+                self.assertEqual(api.call('list',public=True,q='测试集')['rows'][0]['id'],self.key)
+                self.assertEqual(len(manifest(api,self.key)),3)
+                return uid
+            finally:
+                api.close()
+        with ThreadPoolExecutor(30) as pool:
+            ids=set(pool.map(member,range(30)))
+        self.assertEqual(len(ids),30)
+
+    def test_queue(self):
+        q=Transfers(self.a,self.tmp/'a',lambda:None)
+        self.addCleanup(q.shutdown)
+        task=q.add('upload',**{k:v for k,v in self.job.items() if k!='id'})
+        limit=time.monotonic()+15
+        while task['state'] not in ('完成','失败') and time.monotonic()<limit:
+            time.sleep(.05)
+        self.assertEqual(task['state'],'完成',task)
+        self.assertEqual(task['moved'],task['total'])
+
+if __name__=="__main__":
+    unittest.main()

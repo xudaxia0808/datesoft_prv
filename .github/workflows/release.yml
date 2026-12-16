@@ -1,0 +1,38 @@
+name: 发布 Windows 安装包
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 要发布的版本标签，例如 v1.0.0
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: datacabinet-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    # Only bootstrap the very first push. Later releases require an explicit manual run.
+    if: >-
+      github.event.repository.private &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.before == '0000000000000000000000000000000000000000' &&
+        startsWith(github.event.head_commit.message, '初版V1.0.0发布')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: 核对版本和附件，上传草稿并发布
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.version || 'v1.0.0' }}
+        run: python3 .github/publish.py

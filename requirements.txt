@@ -1,0 +1,5 @@
+aiohttp==3.11.10
+cryptography==44.0.1
+pillow==11.1.0
+pywin32==308
+pyinstaller==6.21.0
