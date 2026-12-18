@@ -98,11 +98,37 @@ class TestCabinet(unittest.TestCase):
         queued = {'state': '排队', 'kind': 'upload', 'source': str(self.dir)}
         self.assertEqual(task_capabilities(queued, None), {
             '暂停': True, '继续 / 重试': False, '打开位置': True, '取消任务': False,
+            '移除记录': False,
         })
         paused = {'state': '暂停', 'kind': 'download', 'dest': str(self.tmp/'missing')}
         self.assertEqual(task_capabilities(paused, None), {
             '暂停': False, '继续 / 重试': True, '打开位置': False, '取消任务': True,
+            '移除记录': False,
         })
+
+    def test_delete_dataset_moves_files_to_server_trash_and_audits(self):
+        self.send()
+        self.a.call('publish', id=self.key, visible=True)
+        result = self.a.call('delete', id=self.key)
+        self.assertEqual(self.a.call('list')['rows'], [])
+        self.assertEqual(self.b.call('list', public=True)['rows'], [])
+        self.assertTrue((self.tmp/'data'/'.datacabinet'/'trash'/result['deletion_id']/'图片'/'1.jpg').is_file())
+        self.assertRaises(Problem, self.b.call, 'items', id=self.key)
+        with self.service.catalog.session() as db:
+            audit = db.execute("SELECT * FROM deletion_audit WHERE id=?", (result['deletion_id'],)).fetchone()
+        self.assertEqual(audit['dataset'], self.key)
+        self.assertEqual(audit['name'], '测试集')
+
+    def test_completed_transfer_history_can_be_removed_locally(self):
+        queue = Transfers(self.a, self.tmp/'history', lambda:None)
+        self.addCleanup(queue.shutdown)
+        task = queue.add('upload', **{key:value for key,value in self.job.items() if key!='id'})
+        limit=time.monotonic()+15
+        while task['state'] not in ('完成','失败') and time.monotonic()<limit:
+            time.sleep(.05)
+        self.assertEqual(task['state'], '完成', task)
+        queue.remove(task)
+        self.assertNotIn(task, queue.jobs)
 
     def test_interruption(self):
         stop=threading.Event()

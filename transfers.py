@@ -207,6 +207,16 @@ class Transfers:
         finally:
             self.save()
 
+    def remove(self, j):
+        """Forget a terminal transfer locally without changing any server data."""
+        with self.lock:
+            check(j is not self.current and j['state'] in ('完成', '取消', '失败'),
+                  "只能移除已完成、已取消或失败的任务记录")
+            self.jobs.remove(j)
+            self.cache(j).unlink(missing_ok=True)
+            self.save()
+        self.notify()
+
     def cache(self,j):
         return self.folder/(j['task']+'.json')
 

@@ -6,6 +6,7 @@ import sqlite3
 import threading
 import uuid
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from common import CHUNK, HOME, Problem, check, component, display, files, linked, relpath, safejoin, sha
@@ -28,8 +29,13 @@ CREATE TABLE IF NOT EXISTS dataset_metadata(
  project TEXT NOT NULL, capture_run TEXT NOT NULL,
  sensor_name TEXT NOT NULL, sensor_type TEXT NOT NULL,
  calibration_path TEXT NOT NULL, ground_truth_path TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS deletion_audit(
+ id TEXT PRIMARY KEY, dataset TEXT NOT NULL, owner INTEGER NOT NULL, name TEXT NOT NULL,
+ n INTEGER NOT NULL, total INTEGER NOT NULL, was_published INTEGER NOT NULL,
+ deleted TEXT NOT NULL, purge_after TEXT NOT NULL, storage TEXT NOT NULL, purged TEXT);
 CREATE INDEX IF NOT EXISTS by_owner ON dataset(owner,folder);
 CREATE INDEX IF NOT EXISTS by_public ON dataset(published);
+CREATE INDEX IF NOT EXISTS by_deletion_purge ON deletion_audit(purge_after);
 """
 
 
@@ -38,10 +44,13 @@ class Catalog:
         self.protected = [Path(config).resolve(), HOME.resolve()]
         self.base = Path(base).resolve() / ".datacabinet"
         self.objects = self.base / "objects"
+        self.trash = self.base / "trash"
         self.datasets = self.base.parent / "datasets"
         self.objects.mkdir(parents=True, exist_ok=True)
+        self.trash.mkdir(parents=True, exist_ok=True)
         self.datasets.mkdir(parents=True, exist_ok=True)
-        check(not linked(self.base) and not linked(self.objects) and not linked(self.datasets), "数据目录不能是链接")
+        check(not linked(self.base) and not linked(self.objects) and not linked(self.trash)
+              and not linked(self.datasets), "数据目录不能是链接")
         self.db = self.base / "index.sqlite"
         self.locks = [threading.Lock() for _ in range(128)]
         self.gate = threading.RLock()
@@ -51,6 +60,7 @@ class Catalog:
             columns = {row['name'] for row in db.execute("PRAGMA table_info(dataset)")}
             if 'materialized' not in columns:
                 db.execute("ALTER TABLE dataset ADD COLUMN materialized TEXT")
+        self.cleanup_deleted()
 
     @contextmanager
     def session(self):
@@ -191,6 +201,10 @@ class Catalog:
                                    (materialized, key))
                         db.commit()
                 return {}
+            if op == 'delete':
+                check(row['ready'], "数据尚未完成")
+                with self.gate:
+                    return self.delete_dataset(db, row)
             check(not row['ready'], "已完成的数据集不能改写")
             if op == "progress":
                 idx = int(a["first"])
@@ -292,6 +306,47 @@ class Catalog:
         if temporary.exists():
             temporary.rmdir()
         return root.relative_to(self.base.parent).as_posix()
+
+    def storage_root(self, row):
+        if row['materialized']:
+            return safejoin(self.base.parent, row['materialized'])
+        return self.objects / row['id']
+
+    def delete_dataset(self, db, row):
+        """Hide a completed owned dataset and retain its bytes in server trash for 30 days."""
+        source = self.storage_root(row)
+        check(source.is_dir() and not linked(source), "数据集文件不存在或存储位置异常")
+        deletion_id = uuid.uuid4().hex
+        storage = f"trash/{deletion_id}"
+        target = safejoin(self.base, storage)
+        check(target.parent.resolve() == self.trash.resolve() and not target.exists(), "回收区位置异常")
+        now = datetime.now(timezone.utc)
+        db.execute("""INSERT INTO deletion_audit(
+                   id,dataset,owner,name,n,total,was_published,deleted,purge_after,storage)
+                   VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                   (deletion_id,row['id'],row['owner'],row['name'],row['n'],row['total'],
+                    int(bool(row['published'])),now.isoformat(),(now+timedelta(days=30)).isoformat(),storage))
+        source.replace(target)
+        db.execute("DELETE FROM dataset_metadata WHERE dataset=?", (row['id'],))
+        db.execute("DELETE FROM item WHERE dataset=?", (row['id'],))
+        db.execute("DELETE FROM dataset WHERE id=?", (row['id'],))
+        db.commit()
+        return {'deletion_id': deletion_id, 'purge_after': (now+timedelta(days=30)).isoformat()}
+
+    def cleanup_deleted(self):
+        """Purge expired server-trash bytes after 30 days and audit rows after one year."""
+        now = datetime.now(timezone.utc)
+        with self.session() as db:
+            rows = db.execute("SELECT id,storage FROM deletion_audit WHERE purged IS NULL AND purge_after<=?",
+                              (now.isoformat(),)).fetchall()
+            for row in rows:
+                target = safejoin(self.base, row['storage'])
+                check(target.parent.resolve() == self.trash.resolve(), "回收区位置异常")
+                if target.exists():
+                    shutil.rmtree(target)
+                db.execute("UPDATE deletion_audit SET purged=? WHERE id=?", (now.isoformat(), row['id']))
+            cutoff = (now - timedelta(days=365)).isoformat()
+            db.execute("DELETE FROM deletion_audit WHERE deleted<?", (cutoff,))
 
     def listing(self, db, me, a):
         public = bool(a.get('public'))

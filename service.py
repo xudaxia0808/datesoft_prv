@@ -1,6 +1,7 @@
 """HTTPS service for a trusted office network. One listener, one catalog."""
 import asyncio
 import base64
+import contextlib
 import datetime as dt
 import ipaddress
 import json
@@ -75,6 +76,7 @@ class Service:
         self.exit = asyncio.Event()
         self.slots = asyncio.Semaphore(12)
         self.catalog = Catalog(self.base, self.config)
+        self.maintenance = asyncio.create_task(self.maintain_storage())
         ctx,self.fingerprint = certificates(self.config)
         app = web.Application(client_max_size=CHUNK+1, handler_args={'max_field_size':16384,
                                                                       'auto_decompress':False})
@@ -88,7 +90,19 @@ class Service:
             self.ready.set()
             await self.exit.wait()
         finally:
+            self.maintenance.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self.maintenance
             await runner.cleanup()
+
+    async def maintain_storage(self):
+        """Keep the server-trash retention policy effective without requiring a restart."""
+        while True:
+            await asyncio.to_thread(self.catalog.cleanup_deleted)
+            try:
+                await asyncio.wait_for(self.exit.wait(), timeout=6 * 60 * 60)
+            except asyncio.TimeoutError:
+                continue
 
     async def handle(self, request):
         try:
@@ -111,9 +125,9 @@ class Service:
                     args,body=json.loads(body),b''
                 check(isinstance(args,dict), "参数格式错误")
                 result = await asyncio.to_thread(self.catalog.request,token,op,args,body)
-            if op in ('start','finish','publish','discard'):
+            if op in ('start','finish','publish','discard','delete'):
                 self.log(f"{peer}   "+dict(start='创建上传',finish='校验完成',publish='更新发布状态',
-                                           discard='取消任务')[op])
+                                           discard='取消任务',delete='删除数据集')[op])
             if isinstance(result,bytes):
                 return web.Response(body=result,content_type='application/octet-stream')
             return web.json_response(result)

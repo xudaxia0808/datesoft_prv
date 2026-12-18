@@ -73,6 +73,7 @@ def task_capabilities(job, current):
         '继续 / 重试': state in ('暂停', '失败') and not active,
         '打开位置': task_location(job).is_dir(),
         '取消任务': state in ('暂停', '失败') and not active,
+        '移除记录': state in ('完成', '取消', '失败') and not active,
     }
 
 
@@ -434,6 +435,8 @@ class Cabinet(Window):
         if r['mine']:
             button(f,"撤回发布" if r['published'] else "发布到公共空间",lambda:self.publish(r)).pack(
                 side="bottom",fill="x",pady=(6,0))
+            button(f,"删除数据集",lambda:self.delete_dataset(r),flat=True,fg=DANGER).pack(
+                side="bottom",fill="x",pady=(6,0))
         button(f,"选择下载",lambda:self.choose(r),True).pack(side="bottom",fill='x',pady=(6,0))
         button(f,"预览图片",lambda:self.show_image(r)).pack(side="bottom",fill='x')
         more=tk.Text(f,height=4,font=(FONT,-14),fg=MUTED,bg=BG,wrap='char',bd=0)
@@ -447,6 +450,13 @@ class Cabinet(Window):
                 else "从公共空间撤回？已下载的副本仍会保留。")
         if messagebox.askyesno("发布范围",prompt,parent=self,default="no"):
             self.run_async(lambda:self.api.call('publish',id=r['id'],visible=visible),lambda _:self.reload())
+
+    def delete_dataset(self, r):
+        message = (f"删除「{r['name']}」？\n\n"
+                   "若已发布，将同时从公共空间撤回。服务器会保留可恢复的副本 30 天；"
+                   "删除记录保留 1 年。")
+        if messagebox.askyesno("删除数据集", message, parent=self, default="no"):
+            self.run_async(lambda:self.api.call('delete',id=r['id']),lambda _:self.reload())
 
     def upload_box(self,single=False):
         src=(filedialog.askopenfilename(parent=self,title="选择一个文件") if single else
@@ -584,7 +594,7 @@ class Cabinet(Window):
         foot=panel(self.work)
         foot.pack(side='bottom',fill='x',padx=18,pady=8)
         self.task_buttons={}
-        for label in ('暂停','继续 / 重试','打开位置','取消任务'):
+        for label in ('暂停','继续 / 重试','打开位置','取消任务','移除记录'):
             control=button(foot,label,lambda s=label:self.task_action(s))
             control.pack(side='left',padx=3)
             self.task_buttons[label]=control
@@ -634,6 +644,10 @@ class Cabinet(Window):
             if messagebox.askyesno("取消任务",prompt,parent=self,default="no"):
                 q=self.jobs
                 self.run_async(lambda:q.cancel(job),lambda _:None)
+        elif action=='移除记录':
+            if messagebox.askyesno("移除传输记录","仅从本机传输中心移除这条记录，不会删除服务器数据。",
+                                   parent=self,default="no"):
+                self.jobs.remove(job)
         self.refresh_tasks()
 
     def refresh_tasks(self):
