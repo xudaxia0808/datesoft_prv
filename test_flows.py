@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from common import CHUNK, Problem, safejoin
+from client import task_capabilities
 from network import API, device_secret
 from service import Service
 from transfers import Transfers, Paused, upload, download, manifest
@@ -81,6 +82,27 @@ class TestCabinet(unittest.TestCase):
         self.send()
         row = self.a.call('list', q='测试集')['rows'][0]
         self.assertEqual(row['metadata'], self.job['metadata'])
+
+    def test_completed_upload_preserves_original_server_paths(self):
+        self.send()
+        stored = self.tmp/'data'/'datasets'/f'测试集-{self.key[:8]}'
+        self.assertEqual((stored/'图片'/'1.jpg').read_bytes(), b'abc')
+        self.assertEqual((stored/'点云.pcd').read_bytes(), (self.dir/'点云.pcd').read_bytes())
+        self.assertFalse((self.tmp/'data'/'.datacabinet'/'objects'/self.key).exists())
+        copied = self.tmp/'download'
+        download(self.a,dict(id=self.key,task='readable',dest=str(copied)),None,
+                 threading.Event(),lambda *_:None)
+        self.assertEqual((copied/'图片'/'1.jpg').read_bytes(), b'abc')
+
+    def test_task_capabilities_follow_task_state(self):
+        queued = {'state': '排队', 'kind': 'upload', 'source': str(self.dir)}
+        self.assertEqual(task_capabilities(queued, None), {
+            '暂停': True, '继续 / 重试': False, '打开位置': True, '取消任务': False,
+        })
+        paused = {'state': '暂停', 'kind': 'download', 'dest': str(self.tmp/'missing')}
+        self.assertEqual(task_capabilities(paused, None), {
+            '暂停': False, '继续 / 重试': True, '打开位置': False, '取消任务': True,
+        })
 
     def test_interruption(self):
         stop=threading.Event()

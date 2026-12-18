@@ -18,8 +18,62 @@ def clear(frame):
         child.destroy()
 
 
+def scroll_dialog(parent, title, width, height):
+    """A sheet with scrolling form content and a permanently visible action area."""
+    d = tk.Toplevel(parent, bg=WHITE)
+    d.title(title)
+    d.minsize(min(width, 480), min(height, 500))
+    d.geometry(f"{min(width, parent.winfo_screenwidth()-32)}x{min(height, parent.winfo_screenheight()-80)}")
+    d.transient(parent)
+    d.grab_set()
+    x = max(0, parent.winfo_rootx() + (parent.winfo_width() - d.winfo_reqwidth()) // 2)
+    y = max(0, parent.winfo_rooty() + (parent.winfo_height() - d.winfo_reqheight()) // 2)
+    d.geometry(f"+{x}+{y}")
+    outer = panel(d)
+    outer.pack(fill="both", expand=True)
+    footer = panel(outer, WHITE)
+    footer.pack(side="bottom", fill="x", padx=25, pady=(10, 18))
+    rule(footer)
+    shell = panel(outer, WHITE)
+    shell.pack(fill="both", expand=True)
+    canvas = tk.Canvas(shell, bg=WHITE, highlightthickness=0, bd=0)
+    bar = ttk.Scrollbar(shell, orient="vertical", command=canvas.yview)
+    canvas.configure(yscrollcommand=bar.set)
+    bar.pack(side="right", fill="y")
+    canvas.pack(side="left", fill="both", expand=True)
+    content = panel(canvas, WHITE)
+    content_id = canvas.create_window((0, 0), window=content, anchor="nw")
+    content.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox("all")))
+    canvas.bind("<Configure>", lambda event: canvas.itemconfigure(content_id, width=event.width))
+    def wheel(event):
+        canvas.yview_scroll(-int(event.delta / 120), "units")
+    for widget in (canvas, content):
+        widget.bind("<MouseWheel>", wheel)
+    d.bind("<Escape>", lambda _: d.destroy())
+    return d, content, footer
+
+
 def local_time(value):
     return datetime.fromisoformat(value).replace(tzinfo=timezone.utc).astimezone().strftime('%m-%d  %H:%M')
+
+
+def task_location(job):
+    path = Path(job.get('dest') or job['source'])
+    return path.parent if job.get('single') else path
+
+
+def task_capabilities(job, current):
+    """Return the actions that are meaningful for one transfer's current state."""
+    if job is None:
+        return {'暂停': False, '继续 / 重试': False, '打开位置': False, '取消任务': False}
+    active = job is current
+    state = job['state']
+    return {
+        '暂停': state == '排队' or (active and state != '暂停中'),
+        '继续 / 重试': state in ('暂停', '失败') and not active,
+        '打开位置': task_location(job).is_dir(),
+        '取消任务': state in ('暂停', '失败') and not active,
+    }
 
 
 def preview(api,key,info):
@@ -399,7 +453,10 @@ class Cabinet(Window):
              filedialog.askdirectory(parent=self,title="选择一个完整的数据集目录"))
         if not src:
             return
-        w,f=dialog(self,"上传数据集",590,650)
+        w,f,footer=scroll_dialog(self,"上传数据集",590,700)
+        body=panel(f, WHITE)
+        body.pack(fill="both", expand=True, padx=25, pady=20)
+        f=body
         text(f,src,14,MUTED,wraplength=485,justify="left").pack(anchor='w')
         name=tk.StringVar(value=Path(src).name)
         text(f,'数据集名称',14).pack(anchor='w',pady=(15,5))
@@ -452,7 +509,7 @@ class Cabinet(Window):
                           note=note.get('1.0','end').strip(),metadata=metadata)
             w.destroy()
             self.goto("tasks")
-        button(f,"开始上传",enqueue,True).pack(side="bottom",fill="x",pady=4)
+        button(footer,"开始上传",enqueue,True,pady=11).pack(fill="x")
 
     def choose(self,r):
         self.status.config(text="正在获取文件清单…")
@@ -526,25 +583,47 @@ class Cabinet(Window):
         self.task_status.pack(side="bottom",anchor="w",padx=20,pady=10)
         foot=panel(self.work)
         foot.pack(side='bottom',fill='x',padx=18,pady=8)
+        self.task_buttons={}
         for label in ('暂停','继续 / 重试','打开位置','取消任务'):
-            button(foot,label,lambda s=label:self.task_action(s)).pack(side='left',padx=3)
+            control=button(foot,label,lambda s=label:self.task_action(s))
+            control.pack(side='left',padx=3)
+            self.task_buttons[label]=control
         self.task_view=table(self.work,[('任务名称',245),('方向',70),('状态',107),('进度',100),
                                        ('总大小',97),('速度',115)])
+        self.task_view.bind("<<TreeviewSelect>>",lambda _:self.refresh_task_actions())
         self.refresh_tasks()
 
-    def task_action(self,action):
+    def selected_task(self):
         picked=self.task_view.selection()
         if not picked:
+            return None
+        return next((job for job in self.jobs.jobs if job['task']==picked[0]),None)
+
+    def refresh_task_actions(self):
+        job=self.selected_task()
+        capabilities=task_capabilities(job, self.jobs.current)
+        for label, control in self.task_buttons.items():
+            control.config(state='normal' if capabilities[label] else 'disabled')
+        if job:
+            self.task_status.config(text=(job['message']+"   "+str(task_location(job))),
+                                    fg=DANGER if job['state']=='失败' else MUTED)
+        else:
+            self.task_status.config(text="选择一个任务后可执行对应操作。",fg=MUTED)
+
+    def task_action(self,action):
+        job=self.selected_task()
+        if not job:
+            self.task_status.config(text="请先选择一个任务。",fg=MUTED)
             return
-        job=next(j for j in self.jobs.jobs if j['task']==picked[0])
+        if not task_capabilities(job,self.jobs.current)[action]:
+            self.task_status.config(text="该任务当前不能执行此操作。",fg=MUTED)
+            return
         if action=='暂停':
             self.jobs.pause(job)
         elif action=='继续 / 重试':
             self.jobs.resume(job)
         elif action=='打开位置':
-            path=Path(job.get('dest') or job['source'])
-            if job.get("single"):
-                path=path.parent
+            path=task_location(job)
             check(path.is_dir(),"目标文件夹尚未创建")
             os.startfile(str(path))
         elif action=='取消任务':
@@ -575,6 +654,7 @@ class Cabinet(Window):
                                         fg=DANGER if job['state']=='失败' else MUTED)
         if not self.jobs.jobs:
             self.task_status.config(text="暂无任务。上传或下载后可在这里查看进度。")
+        self.refresh_task_actions()
 
     def completed(self):
         if self.jobs and self.mode=='tasks':

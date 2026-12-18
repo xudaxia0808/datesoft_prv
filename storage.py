@@ -19,7 +19,7 @@ CREATE TABLE IF NOT EXISTS dataset(
  id TEXT PRIMARY KEY, owner INTEGER NOT NULL, folder INTEGER NOT NULL, name TEXT NOT NULL,
  note TEXT NOT NULL, n INTEGER NOT NULL, total INTEGER NOT NULL, ready INTEGER DEFAULT 0,
  published TEXT, signature TEXT, created TEXT DEFAULT CURRENT_TIMESTAMP,
- external TEXT, UNIQUE(owner,folder,name));
+ external TEXT, materialized TEXT, UNIQUE(owner,folder,name));
 CREATE TABLE IF NOT EXISTS item(
  dataset TEXT, idx INTEGER, name TEXT, norm TEXT, length INTEGER, digest TEXT, done INTEGER,
  PRIMARY KEY(dataset,idx), UNIQUE(dataset,norm));
@@ -38,14 +38,19 @@ class Catalog:
         self.protected = [Path(config).resolve(), HOME.resolve()]
         self.base = Path(base).resolve() / ".datacabinet"
         self.objects = self.base / "objects"
+        self.datasets = self.base.parent / "datasets"
         self.objects.mkdir(parents=True, exist_ok=True)
-        check(not linked(self.base) and not linked(self.objects), "数据目录不能是链接")
+        self.datasets.mkdir(parents=True, exist_ok=True)
+        check(not linked(self.base) and not linked(self.objects) and not linked(self.datasets), "数据目录不能是链接")
         self.db = self.base / "index.sqlite"
         self.locks = [threading.Lock() for _ in range(128)]
         self.gate = threading.RLock()
         with self.session() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
+            columns = {row['name'] for row in db.execute("PRAGMA table_info(dataset)")}
+            if 'materialized' not in columns:
+                db.execute("ALTER TABLE dataset ADD COLUMN materialized TEXT")
 
     @contextmanager
     def session(self):
@@ -161,8 +166,7 @@ class Catalog:
                 part = db.execute("SELECT * FROM item WHERE dataset=? AND idx=?",
                                   (key,int(a['idx']))).fetchone()
                 check(part and 0 <= a['offset'] <= part['length'], "文件或偏移无效")
-                path = (safejoin(row['external'], part['name']) if row['external']
-                        else self.objects / key / str(part['idx']))
+                path = self.item_path(row, part)
                 check(not linked(path) and path.stat().st_size == part['length'], "原始文件已变更")
                 with path.open('rb') as f:
                     f.seek(a['offset'])
@@ -182,7 +186,9 @@ class Catalog:
                         s = db.execute("SELECT COUNT(*),SUM(length) FROM item WHERE dataset=? AND done=1",
                                        (key,)).fetchone()
                         check(tuple(s) == (row['n'],row['total']), "未完成全部文件校验")
-                        db.execute("UPDATE dataset SET ready=1 WHERE id=?", (key,))
+                        materialized = self.materialize(row, db)
+                        db.execute("UPDATE dataset SET ready=1,materialized=? WHERE id=?",
+                                   (materialized, key))
                         db.commit()
                 return {}
             check(not row['ready'], "已完成的数据集不能改写")
@@ -209,6 +215,7 @@ class Catalog:
                     db.execute("DELETE FROM dataset WHERE id=?", (key,))
                     db.commit()
                     shutil.rmtree(self.objects / key, ignore_errors=True)
+                    shutil.rmtree(self.dataset_root(row), ignore_errors=True)
                 return {}
             raise Problem("未识别的请求")
 
@@ -249,6 +256,42 @@ class Catalog:
                 raise Problem("服务端校验失败，请重试此任务")
             db.execute("UPDATE item SET done=1 WHERE dataset=? AND idx=?", (key,idx))
         return {"next":pos}
+
+    def dataset_root(self, row):
+        """A completed dataset has a readable name plus an immutable ID suffix."""
+        folder = component(f"{row['name'][:200]}-{row['id'][:8]}")
+        root = self.datasets / folder
+        check(root.resolve().is_relative_to(self.datasets.resolve()), "数据集存储位置异常")
+        return root
+
+    def item_path(self, row, item):
+        if row['external']:
+            return safejoin(row['external'], item['name'])
+        if row['materialized']:
+            return safejoin(self.base.parent, row['materialized'] + '/' + item['name'])
+        return self.objects / row['id'] / str(item['idx'])
+
+    def materialize(self, row, db):
+        """Move verified internal objects into a readable, original-path dataset directory."""
+        root = self.dataset_root(row)
+        check(not linked(root), "数据集存储位置异常")
+        root.mkdir(parents=True, exist_ok=True)
+        rows = db.execute("SELECT idx,name,length,digest FROM item WHERE dataset=? ORDER BY idx", (row['id'],))
+        for item in rows:
+            source = self.objects / row['id'] / str(item['idx'])
+            destination = safejoin(root, item['name'])
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if destination.exists():
+                check(destination.is_file() and not linked(destination) and
+                      destination.stat().st_size == item['length'] and sha(destination) == item['digest'],
+                      "正式数据集目录内容异常")
+            else:
+                check(source.is_file() and not linked(source), "上传文件缺失")
+                source.replace(destination)
+        temporary = self.objects / row['id']
+        if temporary.exists():
+            temporary.rmdir()
+        return root.relative_to(self.base.parent).as_posix()
 
     def listing(self, db, me, a):
         public = bool(a.get('public'))
