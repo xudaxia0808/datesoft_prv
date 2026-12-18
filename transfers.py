@@ -64,7 +64,7 @@ def upload(api, job, cache, stop, update):
     total=sum(x[1] for x in index)
     job["total"]=total
     state=api.call('start',id=key,count=len(index),total=total,name=job['name'],
-                   folder=job['folder'],note=job['note'])
+                   folder=job['folder'],note=job['note'],metadata=job.get('metadata'))
     if state['ready']:
         return
     update(0,total,"正在上传")

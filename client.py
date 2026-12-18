@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from tkinter import ttk, filedialog, messagebox, simpledialog
 
-from common import DEFAULT, HOME, PORT, CHUNK, Problem, check, component, display, read_json, save_json, size
+from common import DEFAULT, HOME, PORT, CHUNK, Problem, check, component, display, relpath, read_json, save_json, size
 from network import API, device_secret
 from transfers import Transfers, manifest
 from widgets import (BLUE, BG, DANGER, FONT, GREEN, INK, LINE, MUTED, NAV, WHITE, Window,
@@ -365,6 +365,18 @@ class Cabinet(Window):
             line.pack(fill="x",pady=4)
             text(line,tag,14,MUTED).pack(side='left')
             text(line,val,14).pack(side="right")
+        metadata = r.get('metadata')
+        if metadata:
+            source = {'simulation': '仿真', 'real': '真实'}[metadata['source_type']]
+            sensor = {'rgb': 'RGB 相机', 'depth': '深度相机', 'infrared': '红外相机',
+                      'lidar': '点云雷达', 'other': '其他'}[metadata['sensor_type']]
+            for tag, value in [('来源', source), ('项目', metadata['project']), ('批次', metadata['capture_run']),
+                               ('传感器', metadata['sensor_name'] or sensor), ('类型', sensor)]:
+                if value:
+                    line=panel(f)
+                    line.pack(fill="x",pady=4)
+                    text(line,tag,14,MUTED).pack(side='left')
+                    text(line,value,14,wraplength=140,justify='right').pack(side="right")
         if r['mine']:
             button(f,"撤回发布" if r['published'] else "发布到公共空间",lambda:self.publish(r)).pack(
                 side="bottom",fill="x",pady=(6,0))
@@ -387,7 +399,7 @@ class Cabinet(Window):
              filedialog.askdirectory(parent=self,title="选择一个完整的数据集目录"))
         if not src:
             return
-        w,f=dialog(self,"上传数据集",545,460)
+        w,f=dialog(self,"上传数据集",590,650)
         text(f,src,14,MUTED,wraplength=485,justify="left").pack(anchor='w')
         name=tk.StringVar(value=Path(src).name)
         text(f,'数据集名称',14).pack(anchor='w',pady=(15,5))
@@ -397,10 +409,47 @@ class Cabinet(Window):
         text(f,"备注（选填）",14).pack(anchor='w')
         note=tk.Text(f,font=(FONT,-14),height=3,bd=1,relief='solid',wrap="char")
         note.pack(fill='x',pady=7)
+        rule(f)
+        text(f,"数据集记录",16,bold=True).pack(anchor='w',pady=(8,4))
+        text(f,"这些信息随数据集保存到团队服务器，可在详情中查看。",13,MUTED).pack(anchor='w')
+        source=tk.StringVar(value='仿真数据')
+        project=tk.StringVar()
+        capture_run=tk.StringVar()
+        sensor_name=tk.StringVar(value='rgb_front')
+        sensor_type=tk.StringVar(value='RGB 相机')
+        calibration_path=tk.StringVar()
+        ground_truth_path=tk.StringVar()
+        fields=(
+            ('数据来源', source, ('仿真数据', '真实数据')),
+            ('项目名称（选填）', project, None),
+            ('采集批次（选填）', capture_run, None),
+            ('传感器名称', sensor_name, None),
+            ('传感器类型', sensor_type, ('RGB 相机', '深度相机', '红外相机', '点云雷达', '其他')),
+            ('标定文件路径（选填）', calibration_path, None),
+            ('6D Pose 真值路径（选填）', ground_truth_path, None),
+        )
+        for label, variable, choices in fields:
+            row=panel(f)
+            row.pack(fill='x',pady=3)
+            text(row,label,13,MUTED,width=20,anchor='w').pack(side='left')
+            if choices:
+                box=ttk.Combobox(row,textvariable=variable,values=choices,state='readonly',font=(FONT,-13))
+                box.pack(side='right',fill='x',expand=True,ipady=3)
+            else:
+                entry(row,variable).pack(side='right',fill='x',expand=True,ipady=4)
         text(f,"默认仅自己可见。校验完成后可发布到公共空间。",14,GREEN).pack(anchor='w')
         def enqueue():
             title=component(display(name.get()))
-            self.jobs.add('upload',source=src,single=single,folder=self.folder,name=title,note=note.get('1.0','end').strip())
+            source_codes={'仿真数据':'simulation','真实数据':'real'}
+            sensor_codes={'RGB 相机':'rgb','深度相机':'depth','红外相机':'infrared',
+                          '点云雷达':'lidar','其他':'other'}
+            metadata=dict(source_type=source_codes[source.get()],project=project.get(),
+                          capture_run=capture_run.get(),sensor_name=sensor_name.get(),
+                          sensor_type=sensor_codes[sensor_type.get()],
+                          calibration_path=relpath(calibration_path.get().strip()) if calibration_path.get().strip() else '',
+                          ground_truth_path=relpath(ground_truth_path.get().strip()) if ground_truth_path.get().strip() else '')
+            self.jobs.add('upload',source=src,single=single,folder=self.folder,name=title,
+                          note=note.get('1.0','end').strip(),metadata=metadata)
             w.destroy()
             self.goto("tasks")
         button(f,"开始上传",enqueue,True).pack(side="bottom",fill="x",pady=4)

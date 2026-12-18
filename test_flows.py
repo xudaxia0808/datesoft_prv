@@ -68,6 +68,20 @@ class TestCabinet(unittest.TestCase):
         self.assertRaises(Problem,self.b.call,'read',id=self.key,idx=0,offset=0)
         self.assertEqual(self.b.call('list',public=True)['rows'],[])
 
+    def test_upload_records_dataset_metadata(self):
+        self.job['metadata'] = {
+            'source_type': 'simulation',
+            'project': '交会仿真',
+            'capture_run': 'sim_0001',
+            'sensor_name': 'rgb_front',
+            'sensor_type': 'rgb',
+            'calibration_path': 'calibration.yaml',
+            'ground_truth_path': 'ground_truth.csv',
+        }
+        self.send()
+        row = self.a.call('list', q='测试集')['rows'][0]
+        self.assertEqual(row['metadata'], self.job['metadata'])
+
     def test_interruption(self):
         stop=threading.Event()
         def pause(amount,*_):

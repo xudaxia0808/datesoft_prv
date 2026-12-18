@@ -23,6 +23,11 @@ CREATE TABLE IF NOT EXISTS dataset(
 CREATE TABLE IF NOT EXISTS item(
  dataset TEXT, idx INTEGER, name TEXT, norm TEXT, length INTEGER, digest TEXT, done INTEGER,
  PRIMARY KEY(dataset,idx), UNIQUE(dataset,norm));
+CREATE TABLE IF NOT EXISTS dataset_metadata(
+ dataset TEXT PRIMARY KEY, source_type TEXT NOT NULL,
+ project TEXT NOT NULL, capture_run TEXT NOT NULL,
+ sensor_name TEXT NOT NULL, sensor_type TEXT NOT NULL,
+ calibration_path TEXT NOT NULL, ground_truth_path TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS by_owner ON dataset(owner,folder);
 CREATE INDEX IF NOT EXISTS by_public ON dataset(published);
 """
@@ -63,6 +68,42 @@ class Catalog:
         check(row, "请先设置个人标识")
         return row
 
+    @staticmethod
+    def metadata(raw):
+        """Validate optional scientific metadata submitted with a new dataset."""
+        if raw is None:
+            return None
+        check(isinstance(raw, dict), "数据集信息格式错误")
+        allowed = {
+            'source_type', 'project', 'capture_run', 'sensor_name', 'sensor_type',
+            'calibration_path', 'ground_truth_path',
+        }
+        check(set(raw).issubset(allowed), "数据集信息包含未知字段")
+        source_type = raw.get('source_type')
+        check(source_type in ('simulation', 'real'), "请选择仿真数据或真实数据")
+
+        def value(name, limit=120):
+            item = raw.get(name, '')
+            check(isinstance(item, str), "数据集信息格式错误")
+            item = item.strip()
+            return display(item, limit) if item else ''
+
+        def file_path(name):
+            item = value(name, 2400)
+            return relpath(item) if item else ''
+
+        sensor_type = raw.get('sensor_type', '')
+        check(sensor_type in ('rgb', 'depth', 'infrared', 'lidar', 'other'), "请选择传感器类型")
+        return {
+            'source_type': source_type,
+            'project': value('project'),
+            'capture_run': value('capture_run'),
+            'sensor_name': value('sensor_name'),
+            'sensor_type': sensor_type,
+            'calibration_path': file_path('calibration_path'),
+            'ground_truth_path': file_path('ground_truth_path'),
+        }
+
     def request(self, token, op, a, data=b''):
         with self.session() as db:
             user = self.who(db, token, op, a)
@@ -84,6 +125,7 @@ class Catalog:
                 total, count = a['total'], a['count']
                 check(type(total) is int and type(count) is int and
                       0 <= total < 2**60 and 1 <= count <= 5000000, "数据集为空或超出限制")
+                metadata = self.metadata(a.get('metadata'))
                 with self.gate:
                     old = db.execute("SELECT * FROM dataset WHERE id=?", (key,)).fetchone()
                     if old:
@@ -94,6 +136,13 @@ class Catalog:
                     check(shutil.disk_usage(self.objects).free > total + 64*1024**2, "服务器剩余空间不足")
                     db.execute("""INSERT INTO dataset(id,owner,folder,name,note,n,total)
                                   VALUES(?,?,?,?,?,?,?)""", (key,me,parent,name,note,count,total))
+                    if metadata:
+                        db.execute("""INSERT INTO dataset_metadata(
+                                      dataset,source_type,project,capture_run,sensor_name,sensor_type,
+                                      calibration_path,ground_truth_path)
+                                      VALUES(:dataset,:source_type,:project,:capture_run,:sensor_name,
+                                      :sensor_type,:calibration_path,:ground_truth_path)""",
+                                   dict(dataset=key, **metadata))
                     (self.objects / key).mkdir(exist_ok=True)
                     db.commit()
                 return {"ready": False}
@@ -213,13 +262,27 @@ class Catalog:
             where += " AND d.folder=?"
             args.append(parent)
         sql = """SELECT d.id,d.name,d.note,d.folder,d.owner,d.n,d.total,d.published,d.created,
-                  COALESCE(d.signature,p.label) author FROM dataset d JOIN person p ON p.id=d.owner
+                  COALESCE(d.signature,p.label) author,
+                  m.source_type,m.project,m.capture_run,m.sensor_name,m.sensor_type,
+                  m.calibration_path,m.ground_truth_path
+                  FROM dataset d JOIN person p ON p.id=d.owner
+                  LEFT JOIN dataset_metadata m ON m.dataset=d.id
                   WHERE d.ready=1 AND """ + where + " ORDER BY COALESCE(d.published,d.created) DESC,d.rowid DESC"
         result = []
         for entry in db.execute(sql,args):
             r = dict(entry)
             r['mine'] = me == r['owner']
             r['author'] += f" · {r['owner']:03d}"
+            if r['source_type']:
+                r['metadata'] = {name: r.pop(name) for name in (
+                    'source_type', 'project', 'capture_run', 'sensor_name', 'sensor_type',
+                    'calibration_path', 'ground_truth_path',
+                )}
+            else:
+                for name in ('source_type', 'project', 'capture_run', 'sensor_name', 'sensor_type',
+                             'calibration_path', 'ground_truth_path'):
+                    r.pop(name)
+                r['metadata'] = None
             r["path"] = ""
             if not public:
                 i = r["folder"]
