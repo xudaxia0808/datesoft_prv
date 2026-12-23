@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from common import CHUNK, HOME, Problem, check, component, display, files, linked, relpath, safejoin, sha
+from common import CHUNK, HOME, LEGACY_CHUNK, Problem, check, component, display, files, linked, relpath, safejoin, sha
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS person(
@@ -176,11 +176,14 @@ class Catalog:
                 part = db.execute("SELECT * FROM item WHERE dataset=? AND idx=?",
                                   (key,int(a['idx']))).fetchone()
                 check(part and 0 <= a['offset'] <= part['length'], "文件或偏移无效")
+                block_size = a.get('chunk', LEGACY_CHUNK)
+                check(type(block_size) is int and LEGACY_CHUNK <= block_size <= CHUNK,
+                      "客户端分块配置无效")
                 path = self.item_path(row, part)
                 check(not linked(path) and path.stat().st_size == part['length'], "原始文件已变更")
                 with path.open('rb') as f:
                     f.seek(a['offset'])
-                    return f.read(CHUNK)
+                    return f.read(block_size)
             check(own and not row['external'], "仅所有者可操作")
             if op == 'publish':
                 check(row['ready'] and type(a['visible']) is bool, "数据尚未完成")
@@ -237,7 +240,9 @@ class Catalog:
         key = row['id']
         name, length, digest = relpath(a['name']), int(a['length']), a['digest']
         offset = int(a['offset'])
-        check(0 <= offset <= length <= row['total'] and len(data) == min(CHUNK, length-offset)
+        remaining = length-offset
+        valid_size = len(data) == 0 if remaining == 0 else 0 < len(data) <= min(CHUNK, remaining)
+        check(0 <= offset <= length <= row['total'] and valid_size
               and re.fullmatch('[0-9a-f]{64}',digest), "分块信息不一致")
         target = self.objects / key / str(idx)
         check(not linked(target) and not linked(target.parent), "存储位置异常")
@@ -347,6 +352,91 @@ class Catalog:
                 db.execute("UPDATE deletion_audit SET purged=? WHERE id=?", (now.isoformat(), row['id']))
             cutoff = (now - timedelta(days=365)).isoformat()
             db.execute("DELETE FROM deletion_audit WHERE deleted<?", (cutoff,))
+
+    def verify_integrity(self, deep=False, limit=200):
+        """Report completed-data/index mismatches without changing either side.
+
+        A normal pass is intentionally inexpensive: it checks the indexed file
+        names, counts and lengths.  A deep pass also recomputes SHA-256 hashes.
+        """
+        check(type(deep) is bool and type(limit) is int and 1 <= limit <= 5000,
+              "检查参数无效")
+        with self.gate:
+            with self.session() as db:
+                datasets = [dict(row) for row in db.execute("""SELECT id,name,n,total,external,materialized
+                    FROM dataset WHERE ready=1 ORDER BY created,id""")]
+                entries = [dict(row) for row in db.execute("""SELECT dataset,idx,name,length,digest
+                    FROM item ORDER BY dataset,idx""")]
+
+            grouped = {row['id']: [] for row in datasets}
+            for entry in entries:
+                if entry['dataset'] in grouped:
+                    grouped[entry['dataset']].append(entry)
+            problems, issue_count = [], 0
+            checked_files = 0
+
+            def issue(row, code, path=''):
+                nonlocal issue_count
+                issue_count += 1
+                if len(problems) < limit:
+                    problems.append({
+                        'dataset_id': row.get('id', ''),
+                        'dataset_name': row.get('name', ''),
+                        'code': code,
+                        'path': str(path),
+                    })
+
+            expected_roots = set()
+            for row in datasets:
+                records = grouped[row['id']]
+                if len(records) != row['n'] or sum(item['length'] for item in records) != row['total']:
+                    issue(row, 'index_count_mismatch')
+                if row['materialized']:
+                    try:
+                        stored = Path(row['materialized'])
+                        check(len(stored.parts) == 2 and stored.parts[0] == 'datasets',
+                              "正式目录索引异常")
+                        expected_roots.add(stored.parts[1])
+                    except Problem:
+                        issue(row, 'storage_path_invalid', row['materialized'])
+                expected = set()
+                for item in records:
+                    try:
+                        path = self.item_path(row, item)
+                    except (OSError, Problem, ValueError):
+                        issue(row, 'storage_path_invalid', item['name'])
+                        continue
+                    expected.add(item['name'] if row['materialized'] or row['external'] else str(item['idx']))
+                    checked_files += 1
+                    if not path.is_file() or linked(path):
+                        issue(row, 'file_missing', item['name'])
+                    elif path.stat().st_size != item['length']:
+                        issue(row, 'size_mismatch', item['name'])
+                    elif deep and sha(path) != item['digest']:
+                        issue(row, 'digest_mismatch', item['name'])
+
+                if not row['external']:
+                    try:
+                        root = self.storage_root(row)
+                        actual = {name for name, _ in files(root)}
+                    except (OSError, Problem, ValueError):
+                        issue(row, 'dataset_directory_missing')
+                    else:
+                        for name in actual - expected:
+                            issue(row, 'unindexed_file', name)
+
+            if self.datasets.exists():
+                for path in self.datasets.iterdir():
+                    if path.name not in expected_roots:
+                        issue({}, 'unindexed_dataset_directory', path.name)
+            return {
+                'deep': deep,
+                'checked_datasets': len(datasets),
+                'checked_files': checked_files,
+                'issue_count': issue_count,
+                'problems': problems,
+                'truncated': issue_count > len(problems),
+            }
 
     def listing(self, db, me, a):
         public = bool(a.get('public'))

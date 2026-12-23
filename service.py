@@ -16,7 +16,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
-from common import APPID, CHUNK, Problem, VERSION, check
+from common import APPID, CHUNK, LEGACY_CHUNK, Problem, VERSION, check
 from storage import Catalog
 
 
@@ -114,7 +114,7 @@ class Service:
             check(not request.headers.get('Content-Encoding'), "不支持传输压缩")
             op = request.match_info['op']
             if op == 'info':
-                return web.json_response({"app":APPID,"version":VERSION})
+                return web.json_response({"app":APPID,"version":VERSION,"chunk":CHUNK})
             token = request.headers.get('X-Device','')
             async with self.slots:
                 body = await asyncio.wait_for(request.read(),90)
@@ -124,6 +124,13 @@ class Service:
                     check(len(body) <= 65536,"参数过长")
                     args,body=json.loads(body),b''
                 check(isinstance(args,dict), "参数格式错误")
+                requested = request.headers.get('X-Data-Chunk')
+                if requested is None:
+                    requested = LEGACY_CHUNK
+                else:
+                    requested = int(requested)
+                check(LEGACY_CHUNK <= requested <= CHUNK, "客户端分块配置无效")
+                args['chunk'] = requested
                 result = await asyncio.to_thread(self.catalog.request,token,op,args,body)
             if op in ('start','finish','publish','discard','delete'):
                 self.log(f"{peer}   "+dict(start='创建上传',finish='校验完成',publish='更新发布状态',

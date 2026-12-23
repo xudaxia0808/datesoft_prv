@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from tkinter import ttk, filedialog, messagebox, simpledialog
 
-from common import DEFAULT, HOME, PORT, CHUNK, Problem, check, component, display, relpath, read_json, save_json, size
+from common import DEFAULT, HOME, PORT, Problem, check, component, display, relpath, read_json, save_json, size
 from network import API, device_secret
 from transfers import Transfers, manifest
 from widgets import (BLUE, BG, DANGER, FONT, GREEN, INK, LINE, MUTED, NAV, WHITE, Window,
@@ -80,7 +80,7 @@ def task_capabilities(job, current):
 def preview(api,key,info):
     from PIL import Image, ImageOps
     raw=b''.join(api.call('read',id=key,idx=info['idx'],offset=i)
-                 for i in range(0,info['length'],CHUNK))
+                 for i in range(0,info['length'],api.chunk))
     check(hashlib.sha256(raw).hexdigest()==info['digest'],"图片校验失败")
     with Image.open(io.BytesIO(raw),formats=('JPEG','PNG','WEBP','BMP')) as im:
         check(im.width*im.height<32000000,"图片过大，请下载后查看")

@@ -9,7 +9,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from common import CHUNK, Problem, safejoin
+from common import CHUNK, LEGACY_CHUNK, Problem, safejoin
 from backup import create_backup, restore_backup
 from client import task_capabilities
 from network import API, device_secret
@@ -96,6 +96,55 @@ class TestCabinet(unittest.TestCase):
         download(self.a,dict(id=self.key,task='readable',dest=str(copied)),None,
                  threading.Event(),lambda *_:None)
         self.assertEqual((copied/'图片'/'1.jpg').read_bytes(), b'abc')
+
+    def test_integrity_check_reports_missing_and_corrupt_completed_files(self):
+        self.send()
+        picture = self.tmp/'data'/'datasets'/f'测试集-{self.key[:8]}'/'图片'/'1.jpg'
+        self.assertEqual(self.service.catalog.verify_integrity()['issue_count'], 0)
+
+        picture.write_bytes(b'xyz')
+        self.assertEqual(self.service.catalog.verify_integrity()['issue_count'], 0)
+        report = self.service.catalog.verify_integrity(deep=True)
+        self.assertEqual(report['issue_count'], 1)
+        self.assertEqual(report['problems'][0]['code'], 'digest_mismatch')
+
+        picture.unlink()
+        report = self.service.catalog.verify_integrity()
+        self.assertEqual(report['issue_count'], 1)
+        self.assertEqual(report['problems'][0]['code'], 'file_missing')
+
+    def test_large_single_file_uses_eight_mebibyte_transfer_blocks(self):
+        source = self.tmp/'large.bin'
+        source.touch()
+        with source.open('r+b') as stream:
+            stream.truncate(20 * 1024**2)
+        calls, original = [], self.a.call
+        def counted(op, blob=None, **args):
+            if op == 'push':
+                calls.append(len(blob))
+            return original(op, blob, **args)
+        self.a.call = counted
+        job = dict(id=uuid.uuid4().hex,name='大文件',folder=0,note='',source=str(source),single=True)
+        upload(self.a,job,self.tmp/'large.json',threading.Event(),lambda *_:None)
+        self.assertEqual(calls, [8 * 1024**2, 8 * 1024**2, 4 * 1024**2])
+
+    def test_server_accepts_legacy_four_mebibyte_upload_blocks(self):
+        source = self.tmp/'legacy.bin'
+        with source.open('wb') as stream:
+            stream.truncate(5 * 1024**2)
+        calls, original = [], self.a.call
+        self.a.chunk = LEGACY_CHUNK
+        def counted(op, blob=None, **args):
+            if op == 'push':
+                calls.append(len(blob))
+            return original(op, blob, **args)
+        self.a.call = counted
+        job = dict(id=uuid.uuid4().hex,name='兼容大文件',folder=0,note='',source=str(source),single=True)
+        upload(self.a,job,self.tmp/'legacy.json',threading.Event(),lambda *_:None)
+        self.assertEqual(calls, [4 * 1024**2, 1 * 1024**2])
+        dest = self.tmp/'legacy-download'
+        download(self.a,dict(id=job['id'],task='legacy',dest=str(dest)),None,threading.Event(),lambda *_:None)
+        self.assertEqual((dest/'legacy.bin').stat().st_size, 5 * 1024**2)
 
     def test_task_capabilities_follow_task_state(self):
         queued = {'state': '排队', 'kind': 'upload', 'source': str(self.dir)}

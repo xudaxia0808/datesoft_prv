@@ -9,7 +9,7 @@ import ssl
 import threading
 from pathlib import Path
 
-from common import APPID, CHUNK, Problem, check
+from common import APPID, CHUNK, LEGACY_CHUNK, Problem, check
 
 class NetworkFailure(Problem):
     pass
@@ -51,6 +51,7 @@ class Connections(threading.local):
 class API:
     def __init__(self,host,port,pin='',token=''):
         self.host,self.port,self.pin,self.token = host.strip(),int(port),pin,token
+        self.chunk = LEGACY_CHUNK
         check(self.host and not any(c in self.host for c in "/\\:@?# \r\n\t") and 0<self.port<=65535,
               "请检查服务器地址与端口")
         self.pool = Connections()
@@ -79,7 +80,7 @@ class API:
 
     def call(self,op,blob=None,**args):
         check(op == "info" or (self.token and self.pin), "请先连接并设置个人标识")
-        headers={"X-Data-App":APPID}
+        headers={"X-Data-App":APPID,"X-Data-Chunk":str(self.chunk)}
         if op != 'info':
             headers["X-Device"] = self.token
         payload=json.dumps(args,ensure_ascii=False,separators=(',',':')).encode('utf-8')
@@ -107,6 +108,10 @@ class API:
             data=json.loads(raw)
             if op=='info':
                 check(data.get('app')==APPID, "请确认服务器程序及版本")
+                chunk=data.get('chunk',LEGACY_CHUNK)
+                check(type(chunk) is int and LEGACY_CHUNK <= chunk <= CHUNK,
+                      "服务器分块配置无效")
+                self.chunk=chunk
             return data
         except (OSError,http.client.HTTPException,ValueError) as e:
             if conn:

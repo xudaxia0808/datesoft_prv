@@ -6,7 +6,7 @@ import uuid
 from pathlib import Path
 from queue import Queue
 
-from common import CHUNK, Problem, check, files, linked, read_json, safejoin, save_json, sha
+from common import Problem, check, files, linked, read_json, safejoin, save_json, sha
 from network import NetworkFailure
 
 class Paused(Exception):
@@ -44,6 +44,7 @@ def parallel(items, worker, stop):
 def upload(api, job, cache, stop, update):
     source = Path(job['source'])
     key=job['id']
+    block_size=api.chunk
     def active():
         if stop.is_set():
             raise Paused()
@@ -83,8 +84,8 @@ def upload(api, job, cache, stop, update):
             f.seek(offset)
             while True:
                 active()
-                blob=f.read(CHUNK)
-                check(len(blob)==min(CHUNK,length-offset), "文件读取不完整")
+                blob=f.read(block_size)
+                check(len(blob)==min(block_size,length-offset), "文件读取不完整")
                 check(path.stat().st_mtime_ns==mtime, "上传期间原文件已修改")
                 ans=api.call("push",blob,id=key,idx=i,name=name,length=length,offset=offset,digest=digest)
                 check(ans['next']==offset+len(blob),"服务端分块位置不一致")
@@ -103,6 +104,7 @@ def upload(api, job, cache, stop, update):
 
 def download(api,job,cache,stop,update):
     key,root=job['id'],Path(job["dest"])
+    block_size=api.chunk
     def active():
         if stop.is_set():
             raise Paused()
@@ -133,7 +135,7 @@ def download(api,job,cache,stop,update):
             while offset < entry["length"]:
                 active()
                 block=api.call('read',id=key,idx=entry['idx'],offset=offset)
-                check(len(block)==min(CHUNK,entry["length"]-offset), "下载内容不完整")
+                check(len(block)==min(block_size,entry["length"]-offset), "下载内容不完整")
                 f.write(block)
                 offset+=len(block)
                 update(len(block),total,None)

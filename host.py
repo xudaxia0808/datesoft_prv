@@ -65,7 +65,10 @@ class Host(Window):
         text(row,"运行记录",18,bold=True).pack(side='left')
         self.old=button(row,"登记已有资料到公共空间",self.register)
         self.old.pack(side='right')
-        button(row,"管理已登记目录",self.manage).pack(side='right',padx=7)
+        self.manage_button=button(row,"管理已登记目录",self.manage)
+        self.manage_button.pack(side='right',padx=7)
+        self.verify_button=button(row,"检查完整性…",self.check_integrity)
+        self.verify_button.pack(side='right',padx=7)
         self.logbox=tk.Text(f,height=7,font=(FONT,-13),state="disabled",relief="flat",
                             bg=NAV,padx=14,pady=10)
         self.logbox.pack(fill="both",expand=True)
@@ -217,6 +220,45 @@ class Host(Window):
             self.log(msg)
         self.run_async(lambda:catalog.index_local(src,lambda msg:self.events.put(lambda:self.log(msg))),
                        lambda _:end("已发布 "+Path(src).name),lambda e:end("登记失败 "+str(e)))
+
+    def check_integrity(self):
+        if not self.server:
+            return self.alert("请先启动服务")
+        if self.busy:
+            return
+        deep=messagebox.askyesnocancel("检查完整性",
+            "普通检查会核对数据集目录、文件数量和大小。\n\n"
+            "是否同时进行深度 SHA-256 校验？深度检查会读取全部数据，"
+            "大数据集可能需要较长时间。",parent=self,default="no")
+        if deep is None:
+            return
+        self.busy=True
+        for item in (self.old,self.manage_button,self.verify_button):
+            item.config(state='disabled')
+        self.log("正在进行"+("深度" if deep else "普通")+"完整性检查。")
+        def done(report):
+            self.busy=False
+            for item in (self.old,self.manage_button,self.verify_button):
+                item.config(state='normal')
+            count=report['issue_count']
+            self.log(f"完整性检查完成：检查 {report['checked_datasets']} 个数据集、"
+                     f"{report['checked_files']} 个文件，发现 {count} 项异常。")
+            for row in report['problems'][:20]:
+                self.log(f"完整性异常  {row['dataset_name'] or '未索引目录'}  "
+                         f"{row['code']}  {row['path']}")
+            if not count:
+                return messagebox.showinfo("完整性检查","未发现数据库索引与数据文件不一致。",parent=self)
+            preview='\n'.join(f"- {row['dataset_name'] or '未索引目录'}：{row['code']} {row['path']}"
+                              for row in report['problems'][:5])
+            more="\n还有更多异常，请查看运行记录。" if report['truncated'] or count>5 else ""
+            messagebox.showwarning("发现数据异常",f"发现 {count} 项异常。程序未自动修改数据。\n\n{preview}{more}",parent=self)
+        def failed(error):
+            self.busy=False
+            for item in (self.old,self.manage_button,self.verify_button):
+                item.config(state='normal')
+            self.log("完整性检查失败："+str(error))
+            self.alert(error)
+        self.run_async(lambda:self.server.catalog.verify_integrity(deep=deep),done,failed)
 
     def manage(self):
         if not self.server:

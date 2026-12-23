@@ -10,7 +10,11 @@ from pathlib import Path, PureWindowsPath
 VERSION = "1.0.0"
 DEFAULT = "192.168.1.66"
 PORT = 443
-CHUNK = 4 * 1024**2
+# Larger blocks reduce HTTPS request/response latency for single multi-gigabyte
+# files, while 8 MiB keeps the service's bounded concurrent request memory sane.
+# Older 1.0 clients used 4 MiB.  New servers continue accepting those blocks.
+LEGACY_CHUNK = 4 * 1024**2
+CHUNK = 8 * 1024**2
 HOME = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "DataCabinet"
 APPID = "DataCabinet/1"
 
