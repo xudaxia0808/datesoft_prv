@@ -4,13 +4,14 @@ from datetime import datetime
 from tkinter import filedialog, messagebox
 from pathlib import Path
 
+from backup import create_backup, restore_backup
 from common import DEFAULT, HOME, PORT, check, read_json, save_json
 from service import Service
 from widgets import Window, panel, text, entry, button, logo, rule, dialog, table, GREEN, MUTED, DANGER, BLUE, NAV, FONT
 
 class Host(Window):
     def __init__(self,home=HOME):
-        super().__init__("数据柜  ·  服务端",820,735,720,635)
+        super().__init__("数据柜  ·  服务端",820,790,720,680)
         self.storage=Path(home)/"host"
         self.cfg=self.storage/"settings.json"
         config=read_json(self.cfg,{})
@@ -47,6 +48,14 @@ class Host(Window):
         self.path=entry(row,self.base)
         self.path.pack(side="left",padx=10,fill='x',expand=True,ipady=7)
         text(f,"使用独立的非共享目录。不要放在用户可直接访问的共享盘内。",14,MUTED).pack(anchor='w',pady=(0,14))
+        row=panel(f)
+        row.pack(fill='x',pady=(0,8))
+        text(row,"备份与恢复",18,bold=True).pack(side='left')
+        self.restore_button=button(row,"从备份恢复…",self.restore_from_backup)
+        self.restore_button.pack(side='right')
+        self.backup_button=button(row,"创建备份…",self.backup_data)
+        self.backup_button.pack(side='right',padx=7)
+        text(f,"仅在服务已停止时可用。恢复会保留当前数据的回退副本。",14,MUTED).pack(anchor='w',pady=(0,14))
         rule(f)
         self.fp=text(f,"启动后在这里核对客户端显示的服务器指纹。",14,BLUE,
                      wraplength=670,justify='left',anchor='w')
@@ -76,6 +85,76 @@ class Host(Window):
         if selected:
             self.base.set(selected)
 
+    def refresh_backup_actions(self):
+        state="normal" if not self.server and not self.busy else "disabled"
+        self.backup_button.config(state=state)
+        self.restore_button.config(state=state)
+
+    def offline_action_allowed(self):
+        if self.busy:
+            return False
+        if self.server:
+            self.alert("请先停止服务，再执行备份或恢复。")
+            return False
+        return True
+
+    def backup_data(self):
+        if not self.offline_action_allowed():
+            return
+        parent=filedialog.askdirectory(parent=self,title="选择备份存放位置")
+        if not parent:
+            return
+        root=Path(self.base.get())
+        if not messagebox.askyesno("创建离线备份",
+                f"将把以下数据完整复制到所选位置：\n{root}\n\n"
+                "包含已完成数据集、索引、回收区和服务端配置。"
+                "已登记的外部原始目录不会被复制。确认创建？",parent=self):
+            return
+        self.busy=True
+        self.refresh_backup_actions()
+        self.log("正在创建离线备份，请勿关闭服务端程序。")
+        def done(path):
+            self.busy=False
+            self.refresh_backup_actions()
+            self.log("备份已创建："+str(path))
+            messagebox.showinfo("备份完成",f"备份已创建：\n{path}",parent=self)
+        def failed(error):
+            self.busy=False
+            self.refresh_backup_actions()
+            self.log("备份失败："+str(error))
+            self.alert(error)
+        self.run_async(lambda:create_backup(root,self.storage,parent),done,failed)
+
+    def restore_from_backup(self):
+        if not self.offline_action_allowed():
+            return
+        backup=filedialog.askdirectory(parent=self,title="选择数据柜备份目录")
+        if not backup:
+            return
+        root=Path(self.base.get())
+        if not messagebox.askyesno("从备份恢复",
+                "恢复会替换当前的数据目录和服务端配置。\n\n"
+                "当前的 datasets、.datacabinet 和服务端配置不会直接删除，"
+                "会移动到回退目录；登记的外部原始目录不会从备份中恢复。\n\n"
+                "确认继续？",parent=self,default="no"):
+            return
+        self.busy=True
+        self.refresh_backup_actions()
+        self.log("正在恢复备份，请勿关闭服务端程序。")
+        def done(result):
+            self.busy=False
+            self.refresh_backup_actions()
+            self.log("恢复完成。原数据回退目录："+result["data_rollback"])
+            messagebox.showinfo("恢复完成",
+                "数据与索引已恢复。请关闭并重新打开服务端程序后，再启动服务。\n\n"
+                "原数据回退目录：\n"+result["data_rollback"],parent=self)
+        def failed(error):
+            self.busy=False
+            self.refresh_backup_actions()
+            self.log("恢复失败："+str(error))
+            self.alert(error)
+        self.run_async(lambda:restore_backup(backup,root,self.storage),done,failed)
+
     def switch(self):
         if self.busy:
             return
@@ -84,6 +163,7 @@ class Host(Window):
                 return
             self.server.stop()
             self.server=None
+            self.refresh_backup_actions()
             self.status.config(text='●  已停止',fg=MUTED)
             self.toggle.config(text="启动服务")
             self.fp.config(text='启动后可核对服务指纹。')
@@ -109,6 +189,7 @@ class Host(Window):
             return
         save_json(self.cfg,dict(address=address,port=port,base=str(root),start=True))
         self.toggle.config(text="停止服务")
+        self.refresh_backup_actions()
         for box in (self.path,self.addr,self.portbox,self.pick):
             box.config(state="disabled")
         self.status.config(text="●  正在运行",fg=GREEN)

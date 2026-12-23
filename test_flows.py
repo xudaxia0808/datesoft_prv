@@ -1,4 +1,6 @@
 import os
+import shutil
+import sqlite3
 import tempfile
 import threading
 import time
@@ -8,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from common import CHUNK, Problem, safejoin
+from backup import create_backup, restore_backup
 from client import task_capabilities
 from network import API, device_secret
 from service import Service
@@ -129,6 +132,31 @@ class TestCabinet(unittest.TestCase):
         self.assertEqual(task['state'], '完成', task)
         queue.remove(task)
         self.assertNotIn(task, queue.jobs)
+
+    def test_offline_backup_and_restore_recovers_data_index_and_host_configuration(self):
+        self.send()
+        certificate = (self.tmp/'cfg'/'service.pem').read_bytes()
+        # A real offline backup starts after active clients have disconnected.
+        self.a.close()
+        self.b.close()
+        self.service.stop()
+        backup = create_backup(self.tmp/'data', self.tmp/'cfg', self.tmp/'backups')
+        self.assertTrue((backup/'manifest.json').is_file())
+        self.assertTrue((backup/'datasets'/f'测试集-{self.key[:8]}'/'图片'/'1.jpg').is_file())
+
+        shutil.rmtree(self.tmp/'data'/'datasets')
+        (self.tmp/'data'/'.datacabinet'/'index.sqlite').unlink()
+        (self.tmp/'cfg'/'service.pem').write_bytes(b'broken')
+
+        restored = restore_backup(backup, self.tmp/'data', self.tmp/'cfg')
+        self.assertTrue((self.tmp/'data'/'datasets'/f'测试集-{self.key[:8]}'/'图片'/'1.jpg').is_file())
+        self.assertEqual((self.tmp/'cfg'/'service.pem').read_bytes(), certificate)
+        db = sqlite3.connect(self.tmp/'data'/'.datacabinet'/'index.sqlite')
+        try:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM dataset WHERE id=?", (self.key,)).fetchone()[0], 1)
+        finally:
+            db.close()
+        self.assertTrue(Path(restored['data_rollback']).is_dir())
 
     def test_interruption(self):
         stop=threading.Event()
